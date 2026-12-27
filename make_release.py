@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path
 
 REPO = "Anissimo/frostlight"
-INSTALLER = "1.1.0"
+INSTALLER = "1.2.0"
 SERVER = "100.93.117.49:25565"
 
 here = Path(__file__).parent

@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -59,14 +61,14 @@ const (
 
 var client = &http.Client{Timeout: 15 * time.Minute}
 
-func fetch(url string) ([]byte, error) {
+func fetch(ctx context.Context, url string) ([]byte, error) {
 	if path, local := strings.CutPrefix(url, "file://"); local {
 		return os.ReadFile(path)
 	}
 	if !strings.HasPrefix(url, "https://") {
 		return nil, fmt.Errorf("небезопасный адрес: %s", url)
 	}
-	request, err := http.NewRequest(http.MethodGet, url, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -82,10 +84,10 @@ func fetch(url string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(response.Body, 1<<29))
 }
 
-func LoadManifest(url string) (*Manifest, error) {
-	data, err := fetch(url)
+func LoadManifest(ctx context.Context, url string) (*Manifest, error) {
+	data, err := fetch(ctx, url)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("нет связи с GitHub, проверь интернет: %w", err)
 	}
 	var manifest Manifest
 	if err := json.Unmarshal(data, &manifest); err != nil {
@@ -159,26 +161,72 @@ func unzip(data []byte) (map[string][]byte, error) {
 	return files, nil
 }
 
-// Apply сначала скачивает и проверяет всё, и только потом меняет папку игры.
-// Заменённые и убранные файлы переезжают в .frostlight-backup.
-func Apply(game string, manifest *Manifest, progress func(done, total int)) error {
-	state := ReadState(game)
-	type change struct {
-		target string
-		data   []byte
+type change struct {
+	file   File
+	target string
+	data   []byte
+}
+
+// download качает файлы в несколько потоков и сверяет каждый с манифестом
+func download(ctx context.Context, manifest *Manifest, changes []change, progress func(done, total int)) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	extras := sync.OnceValues(func() (map[string][]byte, error) {
+		archive, err := fetch(ctx, manifest.Extras)
+		if err != nil {
+			return nil, err
+		}
+		return unzip(archive)
+	})
+	var group sync.WaitGroup
+	var lock sync.Mutex
+	done := 0
+	slots := make(chan struct{}, 6)
+	for index := range changes {
+		group.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			if ctx.Err() != nil {
+				return
+			}
+			item := &changes[index]
+			var err error
+			if item.file.URL != "" {
+				item.data, err = fetch(ctx, item.file.URL)
+			} else {
+				var files map[string][]byte
+				files, err = extras()
+				item.data = files[item.file.Path]
+			}
+			if err == nil && hash(item.data) != item.file.SHA1 {
+				err = errors.New("файл повреждён или подменён")
+			}
+			if err != nil {
+				cancel(fmt.Errorf("%s: %w", item.file.Path, err))
+				return
+			}
+			lock.Lock()
+			done++
+			progress(done, len(changes))
+			lock.Unlock()
+		})
 	}
+	group.Wait()
+	return context.Cause(ctx)
+}
+
+// Apply сначала скачивает и проверяет всё, и только потом меняет папку игры.
+// Отмена во время скачивания ничего не меняет, сбой при записи откатывается.
+// Заменённые и убранные файлы переезжают в .frostlight-backup.
+func Apply(ctx context.Context, game string, manifest *Manifest, progress func(done, total int)) error {
+	state := ReadState(game)
 	var changes []change
-	var extras map[string][]byte
 	next := State{Version: manifest.Version, Files: map[string]string{}, Defaults: map[string]string{}}
 
-	for index, file := range manifest.Files {
-		progress(index, len(manifest.Files))
+	for _, file := range manifest.Files {
 		target, err := safePath(game, file.Path)
 		if err != nil {
 			return err
-		}
-		if file.Policy != "once" {
-			next.Files[file.Path] = file.SHA1
 		}
 		current := fileHash(target)
 		if file.Policy == "once" {
@@ -188,72 +236,32 @@ func Apply(game string, manifest *Manifest, progress func(done, total int)) erro
 				continue
 			}
 			next.Defaults[file.Path] = file.SHA1
-		}
-		if current == file.SHA1 {
-			continue
-		}
-		var data []byte
-		if file.URL != "" {
-			data, err = fetch(file.URL)
 		} else {
-			if extras == nil {
-				var archive []byte
-				if archive, err = fetch(manifest.Extras); err == nil {
-					extras, err = unzip(archive)
-				}
-			}
-			data = extras[file.Path]
+			next.Files[file.Path] = file.SHA1
 		}
-		if err != nil {
-			return fmt.Errorf("%s: %w", file.Path, err)
+		if current != file.SHA1 {
+			changes = append(changes, change{file: file, target: target})
 		}
-		if hash(data) != file.SHA1 {
-			return fmt.Errorf("%s: файл повреждён или подменён", file.Path)
-		}
-		changes = append(changes, change{target, data})
 	}
-
-	backup := filepath.Join(game, backupName, time.Now().Format("20060102-150405"))
-	move := func(target string) error {
-		if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		relative, err := filepath.Rel(game, target)
-		if err != nil {
-			return err
-		}
-		destination := filepath.Join(backup, relative)
-		if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
-			return err
-		}
-		return os.Rename(target, destination)
-	}
-
 	obsolete := slices.Clone(manifest.Retired)
 	for path := range state.Files {
 		if !slices.ContainsFunc(manifest.Files, func(f File) bool { return f.Path == path }) {
 			obsolete = append(obsolete, path)
 		}
 	}
+	var remove []string
 	for _, path := range obsolete {
 		target, err := safePath(game, path)
 		if err != nil {
 			return err
 		}
-		if err := move(target); err != nil {
-			return fmt.Errorf("закрой игру и повтори: %w", err)
-		}
+		remove = append(remove, target)
 	}
-	for _, item := range changes {
-		if err := move(item.target); err != nil {
-			return fmt.Errorf("закрой игру и повтори: %w", err)
-		}
-		if err := os.MkdirAll(filepath.Dir(item.target), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(item.target, item.data, 0o644); err != nil {
-			return err
-		}
+	if err := download(ctx, manifest, changes, progress); err != nil {
+		return err
+	}
+	if err := replace(game, changes, remove); err != nil {
+		return err
 	}
 	if err := enablePacks(game, manifest.ResourcePacks); err != nil {
 		return err
@@ -265,8 +273,57 @@ func Apply(game string, manifest *Manifest, progress func(done, total int)) erro
 	if err := os.MkdirAll(game, 0o755); err != nil {
 		return err
 	}
-	progress(len(manifest.Files), len(manifest.Files))
 	return os.WriteFile(filepath.Join(game, stateName), data, 0o644)
+}
+
+// replace меняет файлы целиком или никак: при ошибке возвращает всё на место
+func replace(game string, changes []change, remove []string) (err error) {
+	backup := filepath.Join(game, backupName, time.Now().Format("20060102-150405"))
+	var undo []func()
+	defer func() {
+		if err != nil {
+			for _, step := range slices.Backward(undo) {
+				step()
+			}
+			err = fmt.Errorf("файлы сборки заняты, закрой игру и повтори: %w", err)
+		}
+	}()
+	move := func(target string) error {
+		if !exists(target) {
+			return nil
+		}
+		relative, err := filepath.Rel(game, target)
+		if err != nil {
+			return err
+		}
+		saved := filepath.Join(backup, relative)
+		if err := os.MkdirAll(filepath.Dir(saved), 0o755); err != nil {
+			return err
+		}
+		if err := os.Rename(target, saved); err != nil {
+			return err
+		}
+		undo = append(undo, func() { _ = os.Rename(saved, target) })
+		return nil
+	}
+	for _, target := range remove {
+		if err := move(target); err != nil {
+			return err
+		}
+	}
+	for _, item := range changes {
+		if err := move(item.target); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(item.target), 0o755); err != nil {
+			return err
+		}
+		undo = append(undo, func() { _ = os.Remove(item.target) })
+		if err := os.WriteFile(item.target, item.data, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var packLine = regexp.MustCompile(`(?m)^resourcePacks:([^\r\n]*)`)

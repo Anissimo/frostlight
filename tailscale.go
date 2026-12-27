@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -29,6 +30,17 @@ func tailscalePath() string {
 	return path
 }
 
+// tailscaleReady: клиент установлен и его служба уже отвечает
+func tailscaleReady() bool {
+	path := tailscalePath()
+	if path == "" {
+		return false
+	}
+	command := exec.Command(path, "status", "--json")
+	hideWindow(command)
+	return command.Run() == nil
+}
+
 func tailscaleRunning(path string) bool {
 	command := exec.Command(path, "status", "--json")
 	hideWindow(command)
@@ -50,12 +62,12 @@ func serverVisible(address string) bool {
 	return true
 }
 
-// installTailscale ставит официальный клиент: пароль и аккаунт человек вводит только на сайте Tailscale
-func installTailscale() error {
+// installTailscale открывает официальный установщик: аккаунт человек заводит только на сайте Tailscale
+func installTailscale(ctx context.Context) error {
 	if runtime.GOOS != "windows" {
 		return openURL("https://tailscale.com/download/mac")
 	}
-	data, err := fetch("https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe")
+	data, err := fetch(ctx, "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe")
 	if err != nil {
 		return err
 	}
@@ -64,23 +76,34 @@ func installTailscale() error {
 		return err
 	}
 	// Установщик подписан Tailscale, Windows сама спросит подтверждение
-	return exec.Command("cmd", "/c", "start", "", path).Run()
+	command := exec.Command("cmd", "/c", "start", "", path)
+	hideWindow(command)
+	return command.Run()
+}
+
+// waitFor опрашивает условие, пока оно не выполнится или человек не отменит
+func waitFor(ctx context.Context, ready func() bool) error {
+	for !ready() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return nil
 }
 
 // tailscaleLogin открывает в браузере вход или регистрацию и ждёт завершения
-func tailscaleLogin(path string) error {
-	command := exec.Command(path, "up")
+func tailscaleLogin(ctx context.Context, path string) error {
+	command := exec.CommandContext(ctx, path, "up")
 	hideWindow(command)
 	stderr, err := command.StderrPipe()
 	if err != nil {
 		return err
 	}
-	command.Stdout = nil
 	if err := command.Start(); err != nil {
 		return err
 	}
-	timer := time.AfterFunc(10*time.Minute, func() { _ = command.Process.Kill() })
-	defer timer.Stop()
 	scanner := bufio.NewScanner(stderr)
 	for scanner.Scan() {
 		if url := loginURL.FindString(scanner.Text()); url != "" {
@@ -89,8 +112,12 @@ func tailscaleLogin(path string) error {
 			}
 		}
 	}
-	if err := command.Wait(); err != nil && !tailscaleRunning(path) {
-		return errors.New("вход не завершён: открой Tailscale и войди там, потом повтори")
+	err = command.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil && !tailscaleRunning(path) {
+		return errors.New("вход не завершён: открой Tailscale, войди там и повтори")
 	}
 	return nil
 }

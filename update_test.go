@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -40,7 +42,7 @@ func TestUpdateKeepsUserDataAndRemovesOldMods(t *testing.T) {
 	game, source := t.TempDir(), t.TempDir()
 	silent := func(int, int) {}
 	first := release(t, source, map[string]string{"mods/a-1.jar": "a1", "options.txt": "fov:1\n"}, "options.txt")
-	if err := Apply(game, first, silent); err != nil {
+	if err := Apply(t.Context(), game, first, silent); err != nil {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(game, "options.txt"), "fov:99\nresourcePacks:[\"mine\"]\n")
@@ -51,7 +53,7 @@ func TestUpdateKeepsUserDataAndRemovesOldMods(t *testing.T) {
 	second := release(t, source, map[string]string{"mods/a-2.jar": "a2", "options.txt": "fov:2\n"}, "options.txt")
 	second.Retired = []string{"mods/legacy.jar"}
 	second.ResourcePacks = []string{"file/pack.zip"}
-	if err := Apply(game, second, silent); err != nil {
+	if err := Apply(t.Context(), game, second, silent); err != nil {
 		t.Fatal(err)
 	}
 
@@ -75,7 +77,7 @@ func TestUntouchedSettingsAreUpdated(t *testing.T) {
 	silent := func(int, int) {}
 	for _, content := range []string{"v1", "v2"} {
 		manifest := release(t, source, map[string]string{"config/a.json": content}, "config/a.json")
-		if err := Apply(game, manifest, silent); err != nil {
+		if err := Apply(t.Context(), game, manifest, silent); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -91,14 +93,14 @@ func TestRealRelease(t *testing.T) {
 		t.Skip("FROSTLIGHT_PACK не задан")
 	}
 	folder, _ := filepath.Abs(dist)
-	manifest, err := LoadManifest("file://" + filepath.Join(folder, "pack.json"))
+	manifest, err := LoadManifest(t.Context(), "file://"+filepath.Join(folder, "pack.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	manifest.Extras = "file://" + filepath.Join(folder, "extras.zip")
 	game := t.TempDir()
 	for range 2 {
-		if err := Apply(game, manifest, func(int, int) {}); err != nil {
+		if err := Apply(t.Context(), game, manifest, func(int, int) {}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -116,11 +118,42 @@ func TestBrokenDownloadChangesNothing(t *testing.T) {
 	manifest := release(t, source, map[string]string{"mods/a.jar": "new"})
 	manifest.Files[0].SHA1 = hash([]byte("другое"))
 
-	if err := Apply(game, manifest, func(int, int) {}); err == nil {
+	if err := Apply(t.Context(), game, manifest, func(int, int) {}); err == nil {
 		t.Fatal("ожидалась ошибка проверки хеша")
 	}
 	if got := read(filepath.Join(game, "mods/a.jar")); got != "old" {
 		t.Errorf("файл изменён: %q", got)
+	}
+}
+
+func TestCancelChangesNothing(t *testing.T) {
+	game, source := t.TempDir(), t.TempDir()
+	manifest := release(t, source, map[string]string{"mods/a.jar": "new"})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if err := Apply(ctx, game, manifest, func(int, int) {}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ожидалась отмена, получено %v", err)
+	}
+	if entries, _ := os.ReadDir(game); len(entries) != 0 {
+		t.Errorf("после отмены остались файлы: %v", entries)
+	}
+}
+
+func TestFailedWriteIsRolledBack(t *testing.T) {
+	game := t.TempDir()
+	write(t, filepath.Join(game, "mods/a.jar"), "old")
+	write(t, filepath.Join(game, "config"), "это файл, а не папка")
+	changes := []change{
+		{target: filepath.Join(game, "mods/a.jar"), data: []byte("new")},
+		{target: filepath.Join(game, "config/b.json"), data: []byte("b")},
+	}
+
+	if err := replace(game, changes, nil); err == nil {
+		t.Fatal("ожидалась ошибка записи")
+	}
+	if got := read(filepath.Join(game, "mods/a.jar")); got != "old" {
+		t.Errorf("старый файл не вернулся: %q", got)
 	}
 }
 

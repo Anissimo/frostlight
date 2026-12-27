@@ -18,8 +18,8 @@ func distance(px, py, ax, ay, bx, by float64) float64 {
 	return math.Hypot(px-ax-t*dx, py-ay-t*dy)
 }
 
-// snowflake рисует снежинку: белую для тёмной панели, чёрную для светлой
-func snowflake(white bool) *image.NRGBA {
+// snowflake рисует снежинку одного цвета, заметного и на белой, и на тёмной панели
+func snowflake() *image.NRGBA {
 	var lines [][4]float64
 	const center = iconSize / 2.0
 	for arm := range 6 {
@@ -35,10 +35,6 @@ func snowflake(white bool) *image.NRGBA {
 			lines = append(lines, [4]float64{midX, midY, x, y})
 		}
 	}
-	shade := uint8(0)
-	if white {
-		shade = 255
-	}
 	canvas := image.NewNRGBA(image.Rect(0, 0, iconSize, iconSize))
 	for y := range iconSize {
 		for x := range iconSize {
@@ -47,7 +43,7 @@ func snowflake(white bool) *image.NRGBA {
 				nearest = math.Min(nearest, distance(float64(x)+0.5, float64(y)+0.5, line[0], line[1], line[2], line[3]))
 			}
 			alpha := math.Max(0, math.Min(1, 1.9-nearest))
-			canvas.SetNRGBA(x, y, color.NRGBA{shade, shade, shade, uint8(alpha * 255)})
+			canvas.SetNRGBA(x, y, color.NRGBA{30, 136, 255, uint8(alpha * 255)})
 		}
 	}
 	return canvas
@@ -69,13 +65,16 @@ func ico(picture *image.NRGBA) []byte {
 		}
 	}
 	pixels.Write(make([]byte, iconSize*4)) // пустая маска, прозрачность уже в альфе
-	var buffer bytes.Buffer
-	_ = binary.Write(&buffer, binary.LittleEndian, []any{
+	head := []any{
 		uint16(0), uint16(1), uint16(1),
 		uint8(iconSize), uint8(iconSize), uint8(0), uint8(0), uint16(1), uint16(32),
 		uint32(40 + pixels.Len()), uint32(22),
 		uint32(40), int32(iconSize), int32(iconSize * 2), uint16(1), uint16(32), [6]uint32{},
-	})
+	}
+	var buffer bytes.Buffer
+	for _, value := range head {
+		_ = binary.Write(&buffer, binary.LittleEndian, value)
+	}
 	buffer.Write(pixels.Bytes())
 	return buffer.Bytes()
 }

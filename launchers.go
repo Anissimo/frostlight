@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -19,7 +21,7 @@ const (
 	Prism      = "Prism Launcher"
 	CurseForge = "CurseForge"
 	Official   = "Официальный Minecraft Launcher"
-	Custom     = "Другой (укажу папку сам)"
+	Custom     = "Другой"
 )
 
 var Launchers = []string{Prism, CurseForge, Official, Custom}
@@ -40,31 +42,75 @@ func exists(path string) bool {
 	return err == nil
 }
 
-// GameDir возвращает папку игры для лаунчера и готовит профиль, если это возможно
-func GameDir(launcher string, manifest *Manifest, custom string) (string, error) {
+// Target описывает, куда ставить и что сделать до и после копирования файлов.
+// finish выполняется последним: пока он не прошёл, лаунчер не видит недоделанную версию.
+type Target struct {
+	Game    string
+	prepare func(ctx context.Context) error
+	finish  func() error
+}
+
+func nothing(context.Context) error { return nil }
+
+// Locate находит место установки, но ничего на диске не меняет
+func Locate(launcher string, manifest *Manifest, folder string) (*Target, error) {
 	switch launcher {
 	case Prism:
-		return preparePrism(manifest)
+		return locatePrism(manifest)
 	case CurseForge:
-		return curseForgeInstance()
+		game, err := curseForgeInstance()
+		if err != nil {
+			return nil, err
+		}
+		return &Target{game, nothing, func() error { return nil }}, nil
 	case Official:
-		return prepareOfficial(manifest)
+		return locateOfficial(manifest)
 	default:
-		if custom == "" {
-			return "", errors.New("не выбрана папка сборки")
+		root := FindRoot(folder)
+		if root == "" {
+			return nil, errors.New("не нашёл папку versions, выбери лаунчер заново")
 		}
-		// Папка Minecraft целиком: не мусорим в корне, а делаем отдельную версию
-		if isMinecraftRoot(custom) {
-			return prepareVersion(custom, manifest)
-		}
-		return custom, nil
+		return versionTarget(root, manifest), nil
 	}
 }
 
-func preparePrism(manifest *Manifest) (string, error) {
+// FindRoot ищет папку, в которой лежит versions: в выбранной, выше неё или на несколько уровней глубже.
+// Лаунчеры хранят её по-разному, например Minecraft/versions или Minecraft/game/versions.
+func FindRoot(folder string) string {
+	if folder == "" {
+		return ""
+	}
+	folder = filepath.Clean(folder)
+	for _, path := range []string{folder, filepath.Dir(folder)} {
+		if strings.EqualFold(filepath.Base(path), "versions") {
+			return filepath.Dir(path)
+		}
+	}
+	skip := []string{"assets", "libraries", "mods", "saves", "config", "resourcepacks", "runtime", "logs", backupName}
+	level := []string{folder}
+	for range 4 {
+		var deeper []string
+		for _, path := range level {
+			if info, err := os.Stat(filepath.Join(path, "versions")); err == nil && info.IsDir() {
+				return path
+			}
+			entries, _ := os.ReadDir(path)
+			for _, entry := range entries {
+				name := strings.ToLower(entry.Name())
+				if entry.IsDir() && !slices.Contains(skip, name) && !strings.HasPrefix(name, "frostlight-removed") {
+					deeper = append(deeper, filepath.Join(path, entry.Name()))
+				}
+			}
+		}
+		level = deeper
+	}
+	return ""
+}
+
+func locatePrism(manifest *Manifest) (*Target, error) {
 	root := appData("PrismLauncher")
 	if !exists(root) {
-		return "", errors.New("Prism Launcher не найден, запусти его хотя бы один раз")
+		return nil, errors.New("Prism Launcher не найден. Запусти его хотя бы один раз и повтори")
 	}
 	instances := filepath.Join(root, "instances")
 	if data, err := os.ReadFile(filepath.Join(root, "prismlauncher.cfg")); err == nil {
@@ -76,30 +122,41 @@ func preparePrism(manifest *Manifest) (string, error) {
 		}
 	}
 	instance := filepath.Join(instances, Name)
-	game := filepath.Join(instance, ".minecraft")
-	if err := os.MkdirAll(game, 0o755); err != nil {
-		return "", err
-	}
-	config := filepath.Join(instance, "instance.cfg")
-	if !exists(config) {
-		content := "[General]\nConfigVersion=1.2\nInstanceType=OneSix\nname=Frostlight SMP\nOverrideMemory=true\nMaxMemAlloc=6144\n"
-		if err := os.WriteFile(config, []byte(content), 0o644); err != nil {
-			return "", err
+	finish := func() error {
+		config := filepath.Join(instance, "instance.cfg")
+		if !exists(config) {
+			content := "[General]\nConfigVersion=1.2\nInstanceType=OneSix\nname=" + Name + "\nOverrideMemory=true\nMaxMemAlloc=6144\n"
+			if err := os.WriteFile(config, []byte(content), 0o644); err != nil {
+				return err
+			}
 		}
+		// Версии игры и загрузчика обновляются вместе со сборкой
+		return writeJSON(filepath.Join(instance, "mmc-pack.json"), map[string]any{
+			"formatVersion": 1,
+			"components": []map[string]any{
+				{"uid": "net.minecraft", "version": manifest.Minecraft, "important": true},
+				{"uid": "net.neoforged", "version": manifest.NeoForge},
+			},
+		}, 0o644)
 	}
-	// Версии игры и загрузчика обновляются вместе со сборкой
-	pack := map[string]any{
-		"formatVersion": 1,
-		"components": []map[string]any{
-			{"uid": "net.minecraft", "version": manifest.Minecraft, "important": true},
-			{"uid": "net.neoforged", "version": manifest.NeoForge},
-		},
-	}
-	data, err := json.MarshalIndent(pack, "", "  ")
+	return &Target{filepath.Join(instance, ".minecraft"), nothing, finish}, nil
+}
+
+func readJSON(path string) (map[string]any, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return game, os.WriteFile(filepath.Join(instance, "mmc-pack.json"), data, 0o644)
+	var document map[string]any
+	return document, json.Unmarshal(data, &document)
+}
+
+func writeJSON(path string, value any, mode os.FileMode) error {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, mode)
 }
 
 var errImport = errors.New("нужен импорт в CurseForge")
@@ -156,10 +213,6 @@ func minecraftDir() string {
 	return appData(".minecraft")
 }
 
-func isMinecraftRoot(folder string) bool {
-	return exists(filepath.Join(folder, "versions")) || exists(filepath.Join(folder, "launcher_profiles.json"))
-}
-
 func javaName() string {
 	if runtime.GOOS == "windows" {
 		return "java.exe"
@@ -168,7 +221,7 @@ func javaName() string {
 }
 
 // findJava ищет Java 21 от лаунчера, а если её нет, скачивает Temurin в свою папку
-func findJava(root string) (string, error) {
+func findJava(ctx context.Context, root string) (string, error) {
 	own := appData("Frostlight", "java")
 	runtimes := []string{filepath.Join(root, "runtime", "java-runtime-delta"), filepath.Join(minecraftDir(), "runtime", "java-runtime-delta")}
 	if runtime.GOOS == "windows" {
@@ -193,7 +246,7 @@ func findJava(root string) (string, error) {
 	if runtime.GOARCH == "arm64" {
 		arch = "aarch64"
 	}
-	data, err := fetch(fmt.Sprintf("https://api.adoptium.net/v3/binary/latest/21/ga/%s/%s/jre/hotspot/normal/eclipse", system, arch))
+	data, err := fetch(ctx, fmt.Sprintf("https://api.adoptium.net/v3/binary/latest/21/ga/%s/%s/jre/hotspot/normal/eclipse", system, arch))
 	if err != nil {
 		return "", fmt.Errorf("не удалось скачать Java: %w", err)
 	}
@@ -223,24 +276,20 @@ func findJava(root string) (string, error) {
 	return "", errors.New("Java скачалась, но не найдена")
 }
 
-func installNeoForge(root string, manifest *Manifest) error {
-	version := "neoforge-" + manifest.NeoForge
-	if exists(filepath.Join(root, "versions", version, version+".json")) {
+// installNeoForge ставит загрузчик официальным установщиком. Метка появляется только после успеха,
+// поэтому прерванная установка в следующий раз пройдёт заново.
+func installNeoForge(ctx context.Context, root string, manifest *Manifest) error {
+	folder := filepath.Join(root, "versions", "neoforge-"+manifest.NeoForge)
+	marker := filepath.Join(folder, ".frostlight-ok")
+	if exists(marker) && exists(filepath.Join(folder, filepath.Base(folder)+".json")) {
 		return nil
 	}
-	// Установщик NeoForge требует этот файл, даже если лаунчер им не пользуется
-	profiles := filepath.Join(root, "launcher_profiles.json")
-	if !exists(profiles) {
-		if err := os.WriteFile(profiles, []byte(`{"profiles":{}}`), 0o600); err != nil {
-			return err
-		}
-	}
-	java, err := findJava(root)
+	java, err := findJava(ctx, root)
 	if err != nil {
 		return err
 	}
 	url := fmt.Sprintf("https://maven.neoforged.net/releases/net/neoforged/neoforge/%[1]s/neoforge-%[1]s-installer.jar", manifest.NeoForge)
-	installer, err := fetch(url)
+	installer, err := fetch(ctx, url)
 	if err != nil {
 		return err
 	}
@@ -249,50 +298,92 @@ func installNeoForge(root string, manifest *Manifest) error {
 		return err
 	}
 	defer os.Remove(temp)
-	command := exec.Command(java, "-jar", temp, "--installClient", root)
+	// Установщик NeoForge требует этот файл, даже если лаунчер им не пользуется
+	profiles := filepath.Join(root, "launcher_profiles.json")
+	if !exists(profiles) {
+		if err := os.WriteFile(profiles, []byte(`{"profiles":{}}`), 0o600); err != nil {
+			return err
+		}
+	}
+	command := exec.CommandContext(ctx, java, "-jar", temp, "--installClient", root)
 	command.Dir = os.TempDir()
 	hideWindow(command)
-	if output, err := command.CombinedOutput(); err != nil {
-		tail := output[max(0, len(output)-400):]
-		return fmt.Errorf("установка NeoForge не удалась: %w: %s", err, tail)
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return nil
+	if err != nil {
+		return fmt.Errorf("установка NeoForge не удалась: %w: %s", err, output[max(0, len(output)-400):])
+	}
+	return os.WriteFile(marker, nil, 0o644)
 }
 
-// prepareVersion создаёт отдельную версию versions/Frostlight SMP, она же папка игры
-func prepareVersion(root string, manifest *Manifest) (string, error) {
-	if err := installNeoForge(root, manifest); err != nil {
-		return "", err
+// versionTarget: отдельная версия versions/Frostlight SMP, она же папка игры
+func versionTarget(root string, manifest *Manifest) *Target {
+	return &Target{
+		Game:    filepath.Join(root, "versions", Name),
+		prepare: func(ctx context.Context) error { return installNeoForge(ctx, root, manifest) },
+		finish:  func() error { return writeVersion(root, manifest) },
 	}
+}
+
+// writeVersion собирает самостоятельную версию из ванильной и NeoForge. Папка игры записана прямо в ней,
+// поэтому моды подхватятся при любых настройках лаунчера, а чужие моды в неё не попадут.
+func writeVersion(root string, manifest *Manifest) error {
 	base := "neoforge-" + manifest.NeoForge
-	data, err := os.ReadFile(filepath.Join(root, "versions", base, base+".json"))
+	result, err := readJSON(filepath.Join(root, "versions", manifest.Minecraft, manifest.Minecraft+".json"))
 	if err != nil {
-		return "", err
+		return err
 	}
-	var document map[string]any
-	if err := json.Unmarshal(data, &document); err != nil {
-		return "", err
-	}
-	document["id"] = Name
-	encoded, err := json.MarshalIndent(document, "", "  ")
+	loader, err := readJSON(filepath.Join(root, "versions", base, base+".json"))
 	if err != nil {
-		return "", err
+		return err
 	}
-	folder := filepath.Join(root, "versions", Name)
-	if err := os.MkdirAll(folder, 0o755); err != nil {
-		return "", err
+	game := filepath.Join(root, "versions", Name)
+	list := func(document map[string]any, keys ...string) []any {
+		for _, key := range keys[:len(keys)-1] {
+			document, _ = document[key].(map[string]any)
+		}
+		values, _ := document[keys[len(keys)-1]].([]any)
+		return values
 	}
-	return folder, os.WriteFile(filepath.Join(folder, Name+".json"), encoded, 0o644)
+	seen := map[any]bool{}
+	var libraries []any
+	for _, library := range slices.Concat(list(loader, "libraries"), list(result, "libraries")) {
+		name := library.(map[string]any)["name"]
+		if !seen[name] {
+			seen[name] = true
+			libraries = append(libraries, library)
+		}
+	}
+	gameArguments := slices.Concat(list(result, "arguments", "game"), list(loader, "arguments", "game"))
+	for index, argument := range gameArguments {
+		if argument == "${game_directory}" {
+			gameArguments[index] = game
+		}
+	}
+	result["arguments"] = map[string]any{
+		"game": gameArguments,
+		"jvm":  slices.Concat(list(result, "arguments", "jvm"), list(loader, "arguments", "jvm")),
+	}
+	result["libraries"] = libraries
+	for _, key := range []string{"mainClass", "type", "time", "releaseTime"} {
+		if value, ok := loader[key]; ok {
+			result[key] = value
+		}
+	}
+	result["id"] = Name
+	return writeJSON(filepath.Join(game, Name+".json"), result, 0o644)
 }
 
 // addProfile добавляет в официальный лаунчер отдельный профиль со своей папкой игры
 func addProfile(path, game string) error {
-	data, err := os.ReadFile(path)
+	document, err := readJSON(path)
 	if err != nil {
 		return err
 	}
-	var document map[string]any
-	if err := json.Unmarshal(data, &document); err != nil {
+	before, err := os.ReadFile(path)
+	if err != nil {
 		return err
 	}
 	list, ok := document["profiles"].(map[string]any)
@@ -311,33 +402,35 @@ func addProfile(path, game string) error {
 	profile["gameDir"] = game
 	profile["lastVersionId"] = Name
 	profile["lastUsed"] = time.Now().UTC().Format(time.RFC3339)
-	updated, err := json.MarshalIndent(document, "", "  ")
-	if err != nil {
+	if err := os.WriteFile(path+".before-frostlight", before, 0o600); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path+".before-frostlight", data, 0o600); err != nil {
-		return err
-	}
-	return os.WriteFile(path, updated, 0o600)
+	return writeJSON(path, document, 0o600)
 }
 
-func prepareOfficial(manifest *Manifest) (string, error) {
+func locateOfficial(manifest *Manifest) (*Target, error) {
 	root := minecraftDir()
 	// Лаунчер из Microsoft Store хранит профили в отдельном файле
-	names := []string{"launcher_profiles.json", "launcher_profiles_microsoft_store.json"}
-	if !exists(filepath.Join(root, names[0])) && !exists(filepath.Join(root, names[1])) {
-		return "", errors.New("официальный лаунчер не найден, запусти его хотя бы один раз и закрой")
-	}
-	game, err := prepareVersion(root, manifest)
-	if err != nil {
-		return "", err
-	}
-	for _, name := range names {
+	var profiles []string
+	for _, name := range []string{"launcher_profiles.json", "launcher_profiles_microsoft_store.json"} {
 		if path := filepath.Join(root, name); exists(path) {
-			if err := addProfile(path, game); err != nil {
-				return "", err
-			}
+			profiles = append(profiles, path)
 		}
 	}
-	return game, nil
+	if len(profiles) == 0 {
+		return nil, errors.New("официальный лаунчер не найден. Запусти его хотя бы один раз и повтори")
+	}
+	target := versionTarget(root, manifest)
+	target.finish = func() error {
+		if err := writeVersion(root, manifest); err != nil {
+			return err
+		}
+		for _, path := range profiles {
+			if err := addProfile(path, target.Game); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return target, nil
 }
