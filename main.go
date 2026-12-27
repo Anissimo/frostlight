@@ -1,15 +1,9 @@
 package main
 
 import (
-	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image"
-	"image/color"
-	"image/png"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +17,7 @@ import (
 
 // Задаются при сборке через -ldflags
 var (
-	version     = "1.0.0"
+	version     = "1.1.0"
 	manifestURL = ""
 )
 
@@ -81,7 +75,7 @@ func chooseLauncher() bool {
 		return false
 	}
 	if choice == Custom {
-		folder, err := zenity.SelectFile(zenity.Directory(), zenity.Title("Папка игры для сборки (пустая или прошлая установка)"))
+		folder, err := zenity.SelectFile(zenity.Directory(), zenity.Title("Выбери папку Minecraft своего лаунчера (в ней лежит versions)"))
 		if err != nil {
 			return false
 		}
@@ -108,7 +102,13 @@ func install() error {
 	if !ask("Поставить сборку "+manifest.Version+" для "+settings.Launcher+"?\n\nЗакрой игру перед продолжением. Миры и личные настройки не трогаются.", "Поставить") {
 		return nil
 	}
+	busyDialog, err := zenity.Progress(zenity.Title(title), zenity.Pulsate(), zenity.NoCancel())
+	if err != nil {
+		return err
+	}
+	_ = busyDialog.Text("Готовлю отдельную версию игры. Первый раз это несколько минут.")
 	game, err := GameDir(settings.Launcher, manifest, settings.Folder)
+	_ = busyDialog.Close()
 	if errors.Is(err, errImport) {
 		if ask("Профиля ещё нет. Открою файл сборки для скачивания: в CurseForge нажми Create Custom Profile, затем Import и выбери его. После импорта нажми здесь «Установить или обновить» ещё раз.", "Скачать") {
 			return openURL(manifest.CurseForgeZip)
@@ -132,9 +132,32 @@ func install() error {
 	}
 	settings.Game = game
 	saveSettings()
-	info("Готово, версия " + manifest.Version + ". Запускай игру через " + settings.Launcher + ".")
+	info("Готово, сборка " + manifest.Version + ".\n\n" + playHint(game) + "\n\n" + trayHint())
 	refresh()
 	return nil
+}
+
+// trayHint объясняет, где искать меню: окна у программы нет
+func trayHint() string {
+	where := "Значок-снежинка живёт возле часов. Если его не видно, нажми стрелку ^ и перетащи снежинку на панель."
+	if runtime.GOOS == "darwin" {
+		where = "Значок-снежинка живёт в строке меню сверху, возле часов."
+	}
+	return where + "\nЧтобы зайти на сервер: нажми на снежинку и выбери «Подключиться к серверу»."
+}
+
+func playHint(game string) string {
+	separate := filepath.Base(game) == Name && filepath.Base(filepath.Dir(game)) == "versions"
+	switch {
+	case settings.Launcher == Official:
+		return "Перезапусти лаунчер и выбери профиль «" + Name + "»."
+	case settings.Launcher == Custom && separate:
+		return "Перезапусти лаунчер и выбери версию «" + Name + "». Если в нём есть настройка «отдельная папка для каждой версии», включи её."
+	case settings.Launcher == Custom:
+		return "Это обычная папка: версию NeoForge поставь в лаунчере сам и укажи ему эту папку игры."
+	default:
+		return "Перезапусти " + settings.Launcher + " и выбери профиль «" + Name + "»."
+	}
 }
 
 func connect() error {
@@ -210,39 +233,8 @@ func run(action func() error) {
 	}
 }
 
-// snowflake рисует значок для трея. Windows ждёт ICO, поэтому PNG заворачивается в него.
-func snowflake() []byte {
-	const size = 32
-	canvas := image.NewNRGBA(image.Rect(0, 0, size, size))
-	blue := color.NRGBA{R: 90, G: 180, B: 255, A: 255}
-	for arm := range 6 {
-		angle := float64(arm) * math.Pi / 3
-		for step := 0.0; step < 14; step += 0.25 {
-			x, y := 15.5+step*math.Cos(angle), 15.5+step*math.Sin(angle)
-			for dx := range 2 {
-				for dy := range 2 {
-					canvas.Set(int(x)+dx, int(y)+dy, blue)
-				}
-			}
-		}
-	}
-	var picture bytes.Buffer
-	_ = png.Encode(&picture, canvas)
-	if runtime.GOOS != "windows" {
-		return picture.Bytes()
-	}
-	var icon bytes.Buffer
-	_ = binary.Write(&icon, binary.LittleEndian, []any{
-		uint16(0), uint16(1), uint16(1),
-		uint8(size), uint8(size), uint8(0), uint8(0), uint16(1), uint16(32),
-		uint32(picture.Len()), uint32(22),
-	})
-	icon.Write(picture.Bytes())
-	return icon.Bytes()
-}
-
 func ready() {
-	systray.SetIcon(snowflake())
+	setIcon()
 	systray.SetTooltip(title)
 	status = systray.AddMenuItem("Проверяю обновления", "")
 	status.Disable()
@@ -260,6 +252,7 @@ func ready() {
 		// Первый запуск проводит по шагам без поиска значка в трее
 		if settings.Launcher == "" {
 			run(func() error {
+				info("Frostlight работает без окна.\n\n" + trayHint())
 				if err := install(); err != nil {
 					return err
 				}

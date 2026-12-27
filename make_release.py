@@ -15,15 +15,17 @@ import zipfile
 from pathlib import Path
 
 REPO = "Anissimo/frostlight"
-INSTALLER = "1.0.0"
+INSTALLER = "1.1.0"
 SERVER = "100.93.117.49:25565"
 
 here = Path(__file__).parent
 root = here.parent
 version = sys.argv[1]
+# тег релиза отличается, когда меняется только установщик: make_release.py 2.6 v2.6.1
+tag = sys.argv[2] if len(sys.argv) > 2 else f"v{version}"
 release = root / f"Frostlight-{version}"
 dist = here / "dist"
-base = f"https://github.com/{REPO}/releases/download/v{version}"
+base = f"https://github.com/{REPO}/releases/download/{tag}"
 headers = {"User-Agent": "frostlight-pack"}
 
 
