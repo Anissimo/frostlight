@@ -10,8 +10,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // Name: так называется профиль или версия у всех лаунчеров
@@ -19,12 +22,14 @@ const Name = "Frostlight SMP"
 
 const (
 	Prism      = "Prism Launcher"
+	Freesm     = "Freesm Launcher"
 	CurseForge = "CurseForge"
 	Official   = "Официальный Minecraft Launcher"
+	TLauncher  = "TLauncher"
 	Custom     = "Другой"
 )
 
-var Launchers = []string{Prism, CurseForge, Official, Custom}
+var Launchers = []string{Prism, Freesm, CurseForge, TLauncher, Official, Custom}
 
 func home(parts ...string) string {
 	base, _ := os.UserHomeDir()
@@ -56,7 +61,10 @@ func nothing(context.Context) error { return nil }
 func Locate(launcher string, manifest *Manifest, folder string) (*Target, error) {
 	switch launcher {
 	case Prism:
-		return locatePrism(manifest)
+		return locatePrism(Prism, appData("PrismLauncher"), "prismlauncher.cfg", manifest)
+	case Freesm:
+		// Freesm это форк Prism: те же инстансы, но своя папка данных
+		return locatePrism(Freesm, appData("FreesmLauncher"), "freesmlauncher.cfg", manifest)
 	case CurseForge:
 		game, err := curseForgeInstance()
 		if err != nil {
@@ -107,13 +115,89 @@ func FindRoot(folder string) string {
 	return ""
 }
 
-func locatePrism(manifest *Manifest) (*Target, error) {
-	root := appData("PrismLauncher")
+// tlauncherRoot читает папку игры из настроек TLauncher или Legacy Launcher, у них общая папка .tlauncher.
+// Если стоят оба, берём тот, которым пользовались последним.
+func tlauncherRoot() string {
+	folder := appData(".tlauncher")
+	if runtime.GOOS == "darwin" {
+		folder = appData("tlauncher")
+	}
+	var root string
+	var latest time.Time
+	for _, name := range []string{"tlauncher-2.0.properties", "legacy.properties"} {
+		path := filepath.Join(folder, name)
+		info, err := os.Stat(path)
+		if err != nil || !info.ModTime().After(latest) {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		game := unescapeProperty(iniValue(string(data), "minecraft.gamedir"))
+		if game == "" {
+			game = minecraftDir()
+		}
+		if !filepath.IsAbs(game) {
+			continue
+		}
+		if found := FindRoot(game); found != "" {
+			root, latest = found, info.ModTime()
+		}
+	}
+	return root
+}
+
+// unescapeProperty разбирает значение из .properties: C\:\\Users и \u0413 вместо русских букв
+func unescapeProperty(value string) string {
+	var units []uint16
+	for index := 0; index < len(value); {
+		if value[index] == '\\' && index+1 < len(value) {
+			if value[index+1] == 'u' && index+6 <= len(value) {
+				if code, err := strconv.ParseUint(value[index+2:index+6], 16, 16); err == nil {
+					units = append(units, uint16(code))
+					index += 6
+					continue
+				}
+			}
+			index++
+		}
+		letter, size := utf8.DecodeRuneInString(value[index:])
+		units = utf16.AppendRune(units, letter)
+		index += size
+	}
+	return string(utf16.Decode(units))
+}
+
+// gameFolder повторяет правило Prism: .minecraft, только если рядом нет папки minecraft
+func gameFolder(instance string) string {
+	if plain := filepath.Join(instance, "minecraft"); exists(plain) {
+		return plain
+	}
+	return filepath.Join(instance, ".minecraft")
+}
+
+// findInstance ищет уже установленную сборку, даже если папку переименовали или перенесли из другого лаунчера
+func findInstance(instances string) string {
+	usual := filepath.Join(instances, Name)
+	if ReadState(gameFolder(usual)).Version != "" {
+		return usual
+	}
+	entries, _ := os.ReadDir(instances)
+	for _, entry := range entries {
+		if instance := filepath.Join(instances, entry.Name()); ReadState(gameFolder(instance)).Version != "" {
+			return instance
+		}
+	}
+	return usual
+}
+
+func locatePrism(launcher, root, config string, manifest *Manifest) (*Target, error) {
 	if !exists(root) {
-		return nil, errors.New("Prism Launcher не найден. Запусти его хотя бы один раз и повтори")
+		return nil, errors.New(launcher + " не найден. Запусти его хотя бы один раз и повтори")
 	}
 	instances := filepath.Join(root, "instances")
-	if data, err := os.ReadFile(filepath.Join(root, "prismlauncher.cfg")); err == nil {
+	if data, err := os.ReadFile(filepath.Join(root, config)); err == nil {
 		if custom := iniValue(string(data), "InstanceDir"); custom != "" {
 			if !filepath.IsAbs(custom) {
 				custom = filepath.Join(root, custom)
@@ -121,7 +205,7 @@ func locatePrism(manifest *Manifest) (*Target, error) {
 			instances = custom
 		}
 	}
-	instance := filepath.Join(instances, Name)
+	instance := findInstance(instances)
 	finish := func() error {
 		config := filepath.Join(instance, "instance.cfg")
 		if !exists(config) {
@@ -139,7 +223,7 @@ func locatePrism(manifest *Manifest) (*Target, error) {
 			},
 		}, 0o644)
 	}
-	return &Target{filepath.Join(instance, ".minecraft"), nothing, finish}, nil
+	return &Target{gameFolder(instance), nothing, finish}, nil
 }
 
 func readJSON(path string) (map[string]any, error) {

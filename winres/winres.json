@@ -1,7 +1,7 @@
 {
   "RT_GROUP_ICON": { "APP": { "0000": "icon.png" } },
   "RT_MANIFEST": { "#1": { "0409": {
-    "identity": { "name": "Frostlight", "version": "1.2.0.0" },
+    "identity": { "name": "Frostlight", "version": "1.3.0.0" },
     "minimum-os": "win10",
     "execution-level": "as invoker",
     "dpi-awareness": "per monitor v2",

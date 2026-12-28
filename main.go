@@ -20,7 +20,7 @@ import (
 
 // Задаются при сборке через -ldflags
 var (
-	version     = "1.2.0"
+	version     = "1.3.0"
 	manifestURL = ""
 )
 
@@ -88,15 +88,25 @@ func openURL(url string) error {
 }
 
 func pickLauncher() (Settings, error) {
+	notes := map[string]string{
+		TLauncher: "И Legacy Launcher тоже",
+		Custom:    "Дальше нужно будет показать папку Minecraft этого лаунчера",
+	}
+	var options []option
+	for _, launcher := range Launchers {
+		options = append(options, option{launcher, notes[launcher]})
+	}
 	index := choose(app, "Каким лаунчером ты играешь?",
 		"Сборка появится в нём отдельной версией «"+Name+"». Твои версии, моды и миры не изменятся.",
-		option{Prism, ""}, option{CurseForge, ""}, option{Official, ""},
-		option{Custom, "Дальше нужно будет показать папку Minecraft этого лаунчера"})
+		options...)
 	if index < 0 {
 		return Settings{}, errClosed
 	}
 	next := Settings{Launcher: Launchers[index]}
-	for next.Launcher == Custom && next.Folder == "" {
+	if next.Launcher == TLauncher {
+		next.Folder = tlauncherRoot() // не нашли: человек покажет папку сам
+	}
+	for (next.Launcher == Custom || next.Launcher == TLauncher) && next.Folder == "" {
 		folder, err := zenity.SelectFile(zenity.Context(app), zenity.Directory(), zenity.Title("Папка Minecraft твоего лаунчера"))
 		if err != nil {
 			return Settings{}, errClosed
@@ -204,7 +214,7 @@ func install(change bool) error {
 		return nil
 	}
 	where := "версию"
-	if next.Launcher != Custom {
+	if next.Launcher != Custom && next.Launcher != TLauncher {
 		where = "профиль"
 	}
 	if choose(app, "Готово", "Перезапусти лаунчер и выбери "+where+" «"+Name+"».\n\n"+trayHint(),
